@@ -74,6 +74,13 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         bot.bot.loop = asyncio.get_running_loop()
         bot.players.clear()
+        # 돌고 있는 봇의 이어 듣기 기록을 건드리지 않게 한다
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, value in (("STATE_FILE", f"{folder.name}/state.json"), ("resumed", False)):
+            patcher = mock.patch.object(bot, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.guild = mock.Mock(id=1)
         self.player = bot.players[1]
         self.recommend()
@@ -795,7 +802,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_error_after_track_is_logged_and_player_recovers(self):
         await self.start("A")
-        with mock.patch.object(bot, "play_next", mock.AsyncMock(side_effect=RuntimeError("고장"))):
+        with mock.patch.object(bot, "start_next", mock.AsyncMock(side_effect=RuntimeError("고장"))):
             with self.assertLogs("discord.music_bot", "ERROR") as logs:
                 await self.finish_track()
         self.assertIn("고장", logs.output[0])
@@ -1159,6 +1166,202 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_position_formats(self):
         self.assertEqual([bot.parse_clock(t) for t in ("90", "1:30", "1:02:05", "0:00", "1:5")], [90, 90, 3725, 0, 65])
+
+    async def test_only_listeners_can_press_buttons(self):
+        view = bot.MusicControlPanel(self.guild)
+        self.interaction.user = mock.Mock(voice=mock.Mock(channel=self.vc.channel))
+        self.assertTrue(await view.interaction_check(self.interaction))
+        for voice in (None, mock.Mock(channel="다른 채널")):
+            self.interaction.user.voice = voice
+            self.assertFalse(await view.interaction_check(self.interaction))
+        self.assertEqual(self.interaction.response.send_message.await_count, 2)
+        self.guild.voice_client = None  # 봇이 나가 있으면 각 버튼이 알아서 안내한다
+        self.assertTrue(await view.interaction_check(self.interaction))
+
+    PLAYLIST = "https://www.youtube.com/playlist?list=PL1"
+
+    def playlist(self, *titles):
+        entries = [{"id": t, "title": t} for t in titles]
+        patcher = mock.patch.object(bot.mix_ytdl, "extract_info", return_value={"title": "목록", "entries": entries})
+        self.addCleanup(patcher.stop)
+        self.ctx.typing = mock.MagicMock()
+        return patcher.start()
+
+    async def test_playlist_is_queued_and_opened_one_by_one(self):
+        fetch = self.refetch()
+        self.playlist("A", "[Private video]", "B", "[Deleted video]", "C")
+        await bot.add.callback(self.ctx, url=self.PLAYLIST)
+        self.assertEqual((self.vc.played, [s.title for s in self.player.queue]), (["A"], ["B", "C"]))
+        self.assertEqual(fetch.await_count, 1)
+        self.assertEqual(self.player.current.requester, "<@1>")
+        self.ctx.send.assert_awaited_once_with("🎵 재생 목록에서 3곡을 추가했습니다", delete_after=10)
+        await self.finish_track()
+        await self.finish_track()
+        self.assertEqual(self.vc.played, ["A", "B", "C"])
+
+    async def test_only_playlist_links_add_many_songs(self):
+        for link in (self.PLAYLIST, "youtube.com/playlist?list=PL1", "https://music.youtube.com/playlist?list=PL1"):
+            self.assertTrue(bot.is_playlist(link), link)
+        for link in ("https://www.youtube.com/watch?v=x&list=PL1", "https://youtu.be/x?list=PL1", "playlist?", "아이유 playlist"):
+            self.assertFalse(bot.is_playlist(link), link)
+
+    async def test_empty_or_broken_playlist_is_reported(self):
+        self.playlist()
+        with self.assertLogs("discord.music_bot", "WARNING"):
+            await bot.add.callback(self.ctx, url=self.PLAYLIST)
+        self.playlist().side_effect = KeyError("깨진 응답")
+        with self.assertLogs("discord.music_bot", "WARNING"):
+            await bot.add.callback(self.ctx, url=self.PLAYLIST)
+        self.assertEqual(self.ctx.send.await_count, 2)
+        self.assertIn("재생할 수 없", self.ctx.send.call_args.args[0])
+
+    async def test_request_while_opening_playlist_song_waits(self):
+        async def slow(url, **kwargs):
+            await asyncio.sleep(0.05)
+            return track(url.split("v=")[-1])
+
+        self.refetch(slow)
+        self.playlist("A", "B")
+        adding = asyncio.create_task(bot.add.callback(self.ctx, url=self.PLAYLIST))
+        await asyncio.sleep(0.02)
+        self.assertTrue(self.player.is_playing)
+        self.player.queue.append(track("C"))
+        await adding
+        self.assertEqual((self.vc.played, [s.title for s in self.player.queue]), (["A"], ["B", "C"]))
+
+    async def test_unavailable_playlist_songs_are_skipped_but_not_forever(self):
+        def fetch(url, **kwargs):
+            if "막힘" in url:
+                raise bot.youtube_dl.utils.DownloadError("막힘")
+            return track(url.split("v=")[-1])
+
+        self.refetch(fetch)
+        self.playlist("막힘1", "막힘2", "A", "막힘3", "막힘4", "막힘5", "막힘6")
+        with self.assertLogs("discord.music_bot", "WARNING"):
+            await bot.add.callback(self.ctx, url=self.PLAYLIST)
+        self.assertEqual(self.vc.played, ["A"])
+        with self.assertLogs("discord.music_bot", "WARNING"):
+            await self.finish_track()
+        self.assertFalse(self.player.is_playing)
+        self.assertEqual([s.title for s in self.player.queue], ["막힘6"])  # 유튜브에 쉬지 않고 요청하지 않게 남겨 둔다
+        self.assertIn("스킵", self.ctx.send.call_args.args[0])
+
+    async def test_stop_while_opening_playlist_song(self):
+        async def slow(url, **kwargs):
+            await asyncio.sleep(0.05)
+            return track("A")
+
+        self.refetch(slow)
+        self.playlist("A", "B")
+        adding = asyncio.create_task(bot.add.callback(self.ctx, url=self.PLAYLIST))
+        await asyncio.sleep(0.02)
+        self.player.reset()  # 정지한 뒤 곧바로 다시 부른 상황
+        await adding
+        self.assertEqual(self.vc.played, [])
+
+    async def test_shuffle_button_appears_with_two_waiting_songs(self):
+        await self.start("A", "B")
+        self.assertNotIn("music:shuffle", str(self.rows(self.card())))
+        self.player.queue.append(track("C"))
+        rows = self.rows(bot.MusicControlPanel(self.guild))
+        self.assertEqual(rows[1], ("-# 다음 곡 · B\n-# 2. C", "music:shuffle"))
+        with mock.patch.object(bot.random, "shuffle", lambda songs: songs.reverse()):
+            await self.press("shuffle")
+        self.assertEqual(self.next_song(), "C")
+
+    async def restart_bot(self, listeners=1):
+        """봇이 꺼졌다 켜진 상황. 음성 채널에 listeners 명이 남아 있다"""
+        bot.players.clear()
+        self.player = bot.players[1]
+        self.guild.voice_client = None
+        voice = mock.Mock(id=77, members=[mock.Mock(bot=False)] * listeners)
+
+        async def connect():
+            self.vc = self.guild.voice_client = FakeVoiceClient(self.guild)
+
+        voice.connect = mock.AsyncMock(side_effect=connect)
+        self.guild.get_channel = lambda id: voice if id == 77 else None
+        self.guild.text_channels[0].send = mock.AsyncMock()
+        bot.resumed = False
+        await self.start_bot()
+        return voice
+
+    async def play_and_save(self):
+        bot.resumed = True
+        self.vc.channel.id = 77
+        await self.start("A", "B", "C")
+        self.player.current.elapsed, self.player.current.data = 83, {"duration": 200}
+        self.player.current.requester = "<@1>"
+        await self.press_repeat()
+        await self.tick()
+
+    async def test_playback_resumes_after_restart(self):
+        opened = []
+
+        def fetch(url, **kwargs):
+            song = track(url)
+            song.data, song.seek = {"duration": 200}, mock.Mock(return_value=True)
+            opened.append(song)
+            return song
+
+        self.refetch(fetch)
+        await self.play_and_save()
+        await self.restart_bot()
+        self.assertEqual(self.vc.played, ["A"])
+        opened[0].seek.assert_called_once_with(83)
+        self.assertEqual((self.player.current.requester, self.player.repeat), ("<@1>", True))
+        self.assertEqual([s.title for s in self.player.queue], ["B", "C"])
+        self.assertEqual(self.player.played_ids, ["A"])
+        self.assertTrue(bot.resumed)
+
+    async def test_playback_does_not_resume_in_empty_channel(self):
+        await self.play_and_save()
+        voice = await self.restart_bot(listeners=0)
+        voice.connect.assert_not_awaited()
+
+    async def test_old_playback_does_not_resume(self):
+        await self.play_and_save()
+        with mock.patch.object(bot.time, "time", return_value=bot.time.time() + 601):
+            voice = await self.restart_bot()
+        voice.connect.assert_not_awaited()
+
+    async def test_stopped_playback_does_not_resume(self):
+        await self.play_and_save()
+        await self.press("stop")
+        await asyncio.sleep(0.05)
+        with mock.patch.object(commands.Bot, "voice_clients", []):
+            await bot.refresh_progress()
+        voice = await self.restart_bot()
+        voice.connect.assert_not_awaited()
+
+    async def test_saved_playback_survives_until_resumed(self):
+        await self.play_and_save()
+        bot.resumed = False
+        with mock.patch.object(commands.Bot, "voice_clients", []):
+            await bot.refresh_progress()  # 켜진 직후, 이어받기 전에 도는 갱신
+        self.assertEqual(list(bot.load_state()), ["1"])
+
+    async def test_broken_state_file_is_ignored(self):
+        with open(bot.STATE_FILE, "w") as f:
+            f.write("{깨짐")
+        with self.assertLogs("discord.music_bot", "WARNING"):
+            await self.restart_bot()
+
+    async def test_failed_save_does_not_stop_progress(self):
+        bot.resumed = True
+        await self.start("A")
+        self.panel_message.edit.reset_mock()
+        with mock.patch.object(bot, "save_state", side_effect=TypeError("고장")), self.assertLogs("discord.music_bot", "ERROR"):
+            await self.tick()
+        self.panel_message.edit.assert_awaited_once()
+
+    async def test_failed_resume_does_not_stop_startup(self):
+        await self.play_and_save()
+        with mock.patch.object(bot, "resume", mock.AsyncMock(side_effect=RuntimeError("접속 실패"))):
+            with self.assertLogs("discord.music_bot", "ERROR"):
+                await self.restart_bot()
+        self.assertTrue(bot.resumed)
+        self.assertIn("음악 컨트롤 패널", self.shown())
 
 
 if __name__ == "__main__":

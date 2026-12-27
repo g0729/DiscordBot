@@ -1,8 +1,13 @@
 import asyncio
+import json
 import logging
+import os
+import random
 import re
 import threading
+import time
 from collections import defaultdict
+from dataclasses import dataclass
 
 import discord
 from discord import ui
@@ -61,6 +66,7 @@ intents.message_content = True
 # 패널의 신청자 표시나 되돌려 주는 신청 글이 알림(@everyone 포함)을 울리지 않게 한다
 bot = commands.Bot(command_prefix="!", intents=intents, allowed_mentions=discord.AllowedMentions.none())
 music_channel = "음악채널"
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")  # 껐다 켜도 이어 듣기 위한 기록
 CHANNEL_LIMIT = 200  # 음악 채널에서 패널을 찾고 글을 정리할 때 보는 최근 글 수
 
 
@@ -73,7 +79,18 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
+    global resumed
     print("ㅎㅇㅎㅇ")
+    if not resumed:
+        state = load_state()
+        for guild in bot.guilds:
+            if str(guild.id) in state:
+                try:
+                    await resume(guild, state[str(guild.id)])
+                except Exception:
+                    log.exception("이어 듣기에 실패했습니다")
+        resumed = True
+
     # 꺼지기 전 곡이 패널에 남아 있을 수 있다
     for guild in bot.guilds:
         await update_panel(guild)
@@ -340,6 +357,88 @@ class Player:
 
 
 players = defaultdict(Player)  # 서버 id 별 상태
+resumed = False  # 저장해 둔 재생을 이어받았는지. 그전에 저장하면 이어받을 기록을 덮어쓴다
+
+
+@dataclass
+class Pending:
+    """대기열에 있지만 아직 음원을 열지 않은 곡. 재생 목록 전체를 한꺼번에 열면 유튜브가 막는다"""
+
+    title: str
+    url: str
+    requester: str = None
+    start: int = 0  # 재생을 시작할 지점(초)
+
+
+def save_state():
+    """재생 중인 서버의 곡과 대기열을 파일에 남긴다"""
+    guilds = {}
+    for voice_client in bot.voice_clients:
+        player = players[voice_client.guild.id]
+        songs = [
+            {"title": song.title, "url": song.url, "requester": song.requester, "start": getattr(song, "elapsed", 0)}
+            for song in [player.current, *player.queue] if song and song.url
+        ]
+        if songs:
+            guilds[voice_client.guild.id] = {
+                "channel": voice_client.channel.id, "repeat": player.repeat, "played_ids": player.played_ids, "songs": songs,
+            }
+    if guilds:
+        # 쓰는 도중에 꺼져도 앞서 저장한 기록이 깨지지 않게 다 쓴 뒤 바꿔 놓는다
+        with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"saved_at": time.time(), "guilds": guilds}, f, ensure_ascii=False)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+    elif os.path.exists(STATE_FILE):
+        os.remove(STATE_FILE)
+
+
+def load_state():
+    """10분 안에 저장된 서버별 기록. 더 오래됐으면 갑자기 노래가 나오지 않게 버린다"""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            state = json.load(f)
+        return state["guilds"] if time.time() - state["saved_at"] < 600 else {}
+    except FileNotFoundError:
+        return {}
+    except (ValueError, KeyError, TypeError) as e:
+        log.warning("이어 듣기 기록을 읽지 못했습니다: %r", e)
+        return {}
+
+
+async def resume(guild, saved):
+    """저장해 둔 곡부터 이어서 튼다. 음성 채널에 듣는 사람이 없으면 들어가지 않는다"""
+    voice = guild.get_channel(saved["channel"])
+    if not voice or all(m.bot for m in voice.members):
+        return
+    await voice.connect()
+    player = players[guild.id]
+    player.repeat, player.played_ids = saved["repeat"], saved["played_ids"]
+    player.queue = [Pending(**song) for song in saved["songs"]]
+    # 안내는 음악 채널에 보내고, 없으면 음성 채널의 채팅에 보낸다
+    await play_next(guild, discord.utils.get(guild.text_channels, name=music_channel) or voice)
+
+
+def is_playlist(url):
+    """곡 하나가 아니라 재생 목록을 가리키는 유튜브 주소인지"""
+    return bool(re.match(r"(https?://)?([\w-]+\.)*youtube\.com/playlist\?\S+$", url.strip(), re.ASCII | re.IGNORECASE))
+
+
+async def find_playlist(url):
+    """재생 목록의 앞 25곡. 하나도 없으면 DownloadError"""
+    try:
+        found = await bot.loop.run_in_executor(None, lambda: mix_ytdl.extract_info(url, download=False))
+        songs = [
+            Pending(entry["title"], f"https://www.youtube.com/watch?v={entry['id']}")
+            for entry in found.get("entries") or []
+            if entry.get("title") not in (None, "[Private video]", "[Deleted video]")
+        ]
+    except youtube_dl.utils.DownloadError:
+        raise
+    except Exception as e:
+        raise youtube_dl.utils.DownloadError(repr(e)) from e
+    if not songs:
+        raise youtube_dl.utils.DownloadError("재생 목록에 틀 수 있는 곡이 없습니다")
+    return songs
 
 
 @bot.command()
@@ -347,21 +446,28 @@ async def add(ctx, *, url):
     """음악 대기열에 곡 추가"""
     async with ctx.typing():
         try:
-            song = await YTDLSource.from_url(url, loop=bot.loop, stream=True)
+            if is_playlist(url):
+                songs = await find_playlist(url)
+            else:
+                songs = [await YTDLSource.from_url(url, loop=bot.loop, stream=True)]
         except youtube_dl.utils.DownloadError as e:
             log.warning("신청곡을 재생할 수 없습니다: %s", e)
             await ctx.send(f"❌ 지금은 재생할 수 없는 곡입니다: {url[:200]}", delete_after=10)
             return
 
-        song.requester = ctx.author.mention
+        for song in songs:
+            song.requester = ctx.author.mention
         player = players[ctx.guild.id]
-        player.queue.append(song)
+        player.queue.extend(songs)
 
     if player.is_playing:
         await update_panel(ctx.guild)
-        await ctx.send(f"🎵 대기열에 추가되었습니다: {short_title(song.title)}", delete_after=10)
+        if len(songs) == 1:
+            await ctx.send(f"🎵 대기열에 추가되었습니다: {short_title(songs[0].title)}", delete_after=10)
     else:
         await play_next(ctx.guild, ctx)
+    if len(songs) > 1:
+        await ctx.send(f"🎵 재생 목록에서 {len(songs)}곡을 추가했습니다", delete_after=10)
 
 
 @bot.command()
@@ -493,8 +599,13 @@ def panel_text(guild):
         "### 일시정지됨" if voice and voice.is_paused() else "### 음악 재생 중",
         f"**[{title}]({track.url})**" if track.url else f"**{title}**",
         f"-# {requester}",
-        f"-# 다음 곡 · {next_title(player)}",
     ]
+    return "\n".join(lines)
+
+
+def waiting_text(player):
+    """다음 곡과 대기열"""
+    lines = [f"-# 다음 곡 · {next_title(player)}"]
     # 번호는 !remove 에 넣는 번호와 같다
     lines += [f"-# {i}. {short_title(song.title)}" for i, song in enumerate(player.queue[1:6], 2)]
     if len(player.queue) > 6:
@@ -530,7 +641,12 @@ async def update_panel(guild):
 
 @tasks.loop(seconds=5)
 async def refresh_progress():
-    """재생 중인 서버의 재생바를 움직이고, 다음에 틀 추천곡을 미리 고른다"""
+    """재생 중인 서버의 재생바를 움직이고, 다음에 틀 추천곡을 미리 고르고, 이어 들을 기록을 남긴다"""
+    if resumed and not bot.is_closed():  # 끄는 중에는 재생이 멈춘 상태가 저장된다
+        try:
+            save_state()
+        except Exception:
+            log.exception("이어 듣기 기록을 저장하지 못했습니다")
     for voice_client in bot.voice_clients:
         player = players[voice_client.guild.id]
         if not (voice_client.is_playing() and player.panel):
@@ -551,11 +667,45 @@ def is_connected(guild):
     return bool(guild.voice_client and guild.voice_client.is_connected())
 
 
+async def open_queued(player):
+    """대기열 맨 앞 곡을 꺼내 재생할 수 있게 연다. 안 열리는 곡은 버리고, 세 곡 연속 안 열리면 None"""
+    queue = player.queue
+    for _ in range(3):
+        if not queue:
+            return None
+        song = queue.pop(0)
+        if not isinstance(song, Pending):
+            return song
+        try:
+            opened = await YTDLSource.from_url(song.url, loop=bot.loop, stream=True)
+        except youtube_dl.utils.DownloadError as e:
+            log.warning("대기열의 %s 을(를) 건너뜁니다: %s", song.title, e)
+            continue
+        if player.queue is not queue:  # 여는 사이 정지해서 대기열이 비워진 경우
+            return None
+        opened.requester = song.requester
+        if song.start and opened.data.get("duration"):
+            await bot.loop.run_in_executor(None, opened.seek, song.start)
+        return opened
+    return None
+
+
 async def play_next(guild, channel):
-    """한 곡 반복, 대기열, 추천곡 순으로 다음 곡을 골라 재생. 안내는 channel 에 보낸다"""
+    """다음 곡을 골라 재생한다. 안내는 channel 에 보낸다"""
     player = players[guild.id]
+    player.is_playing = True  # 곡을 여는 동안 들어온 신청이 재생을 또 시작하지 않게 한다
+    try:
+        await start_next(guild, channel, player)
+    except Exception:
+        # 재생이 끝나 불린 경우 여기서 기록하지 않으면 run_coroutine_threadsafe 가 예외를 삼킨다
+        log.exception("다음 곡으로 넘기지 못했습니다")
+        player.is_playing = bool(guild.voice_client and guild.voice_client.is_playing())
+
+
+async def start_next(guild, channel, player):
+    """한 곡 반복, 대기열, 추천곡 순으로 고른다"""
     track = player.current
-    replay = recommended = None
+    replay = queued = recommended = None
     # 곧바로 끊긴 곡(403 등) 뒤에 반복이나 추천을 이어가면 쉬지 않고 요청하게 되므로 멈춘다
     if player.repeat and track and track.played:
         try:
@@ -567,11 +717,13 @@ async def play_next(guild, channel):
         if not player.repeat or player.current is not track:  # 받는 사이 버튼을 누른 경우
             replay = None
 
-    can_recommend = player.played_ids and is_connected(guild) and (not track or track.played)
-    if can_recommend and not (replay or player.queue):
-        recommended = await recommend(player)
-        if player.queue or not player.played_ids:  # 찾는 사이 신청곡이 들어왔거나 정지한 경우
-            recommended = None
+    if not replay and is_connected(guild):
+        queued = await open_queued(player)
+        can_recommend = player.played_ids and is_connected(guild) and (not track or track.played)
+        if can_recommend and not (queued or player.queue):
+            recommended = await recommend(player)
+            if player.queue or not player.played_ids:  # 찾는 사이 신청곡이 들어왔거나 정지한 경우
+                recommended, queued = None, await open_queued(player)
 
     if not is_connected(guild):
         player.reset()
@@ -580,9 +732,9 @@ async def play_next(guild, channel):
         await update_panel(guild)
         return
 
-    if replay or recommended or player.queue:
-        player.is_playing = True
-        song = player.current = replay or recommended or player.queue.pop(0)
+    song = replay or queued or recommended
+    if song:
+        player.current = song
         if song.id and player.played_ids[-1:] != [song.id]:
             player.played_ids.append(song.id)
 
@@ -600,7 +752,10 @@ async def play_next(guild, channel):
         player.is_playing = False
         player.current = None
         log.info("재생할 곡이 없어 멈춥니다")
-        await channel.send("🎵 대기열이 비어 있습니다.", delete_after=5)
+        if player.queue:
+            await channel.send("❌ 여러 곡이 연달아 열리지 않아 멈췄습니다. 잠시 뒤 `스킵`을 누르면 이어서 틉니다.", delete_after=10)
+        else:
+            await channel.send("🎵 대기열이 비어 있습니다.", delete_after=5)
         await update_panel(guild)
 
 
@@ -608,12 +763,7 @@ async def on_track_end(guild, channel, error):
     """곡이 끝나면 다음 곡으로 넘긴다"""
     if error:
         log.error("재생 중 오류: %s", error)
-    try:
-        await play_next(guild, channel)
-    except Exception:
-        # 여기서 기록하지 않으면 run_coroutine_threadsafe 가 예외를 삼킨다
-        log.exception("다음 곡으로 넘기지 못했습니다")
-        players[guild.id].is_playing = bool(guild.voice_client and guild.voice_client.is_playing())
+    await play_next(guild, channel)
 
 
 async def notice(interaction, text):
@@ -700,6 +850,15 @@ class StopButton(ui.Button):
         await voice.disconnect()
 
 
+class ShuffleButton(ui.Button):
+    def __init__(self):
+        super().__init__(label="섞기", emoji="🔀", style=discord.ButtonStyle.gray, custom_id="music:shuffle")
+
+    async def callback(self, interaction: discord.Interaction):
+        random.shuffle(players[interaction.guild.id].queue)
+        await refresh(interaction)
+
+
 class ControlButtons(ui.ActionRow):
     """재생 버튼 줄. 디스코드는 한 줄에 버튼을 5개까지만 받는다"""
 
@@ -769,10 +928,16 @@ class MusicControlPanel(ui.LayoutView):
         player = players[guild.id] if guild else Player()
         voice = guild.voice_client if guild else None
         track = player.current
-        card = ui.Container(ui.Section(panel_text(guild), accessory=StopButton()), accent_color=0x1DB954)
+        card = ui.Container(accent_color=0x1DB954)
         if not track:
+            card.add_item(ui.Section(panel_text(guild), accessory=StopButton()))
             card.add_item(ui.Separator())
         else:
+            if len(player.queue) > 1:
+                card.add_item(ui.Section(panel_text(guild), accessory=StopButton()))
+                card.add_item(ui.Section(waiting_text(player), accessory=ShuffleButton()))
+            else:
+                card.add_item(ui.Section(f"{panel_text(guild)}\n{waiting_text(player)}", accessory=StopButton()))
             if track.thumbnail:
                 card.add_item(ui.MediaGallery(discord.MediaGalleryItem(track.thumbnail)))
             if track.data.get("duration"):
@@ -782,6 +947,15 @@ class MusicControlPanel(ui.LayoutView):
                 card.add_item(ui.TextDisplay(progress_time(track)))
         card.add_item(ControlButtons(player, paused=bool(voice and voice.is_paused())))
         self.add_item(card)
+
+    async def interaction_check(self, interaction):
+        """듣고 있지 않은 사람이 남의 노래를 바꾸지 못하게 한다"""
+        voice = interaction.guild.voice_client
+        listening = interaction.user.voice
+        if not voice or (listening and listening.channel == voice.channel):
+            return True
+        await notice(interaction, "봇과 같은 음성 채널에 있어야 누를 수 있습니다.")
+        return False
 
 
 bot.run(TOKEN)
