@@ -262,6 +262,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
     async def test_progress_follows_new_panel(self):
         await self.start("A")
         new = mock.Mock(edit=mock.AsyncMock())
+        new.channel.purge = mock.AsyncMock()
         self.guild.text_channels[0].send = mock.AsyncMock(return_value=new)
         await bot.create_music_channel.callback(self.ctx)
         await self.tick()
@@ -386,6 +387,33 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.panel_message.channel.purge = purge
         await self.start_bot()
         self.assertEqual(chats, [self.panel_message])
+
+    async def test_panel_is_found_behind_many_old_chats(self):
+        async def history(*, limit):
+            for message in ([mock.Mock(author="사람", components=[])] * 150 + [self.panel_message])[:limit]:
+                yield message
+
+        self.guild.text_channels[0].history = history
+        await self.start_bot()
+        self.panel_message.channel.purge.assert_awaited_once()
+
+    async def test_new_panel_replaces_old_one(self):
+        await self.start("A")
+        new = mock.Mock(author=bot.bot.user, components=["버튼"])
+        chats = [self.panel_message, new]
+
+        async def purge(*, limit, check):
+            chats[:] = [m for m in chats if not check(m)]
+
+        new.channel.purge = purge
+        self.guild.text_channels[0].send = mock.AsyncMock(return_value=new)
+        await bot.create_music_channel.callback(self.ctx)
+        self.assertEqual(chats, [new])
+
+    async def test_already_deleted_chat_is_not_a_problem(self):
+        message = mock.Mock(delete=mock.AsyncMock(side_effect=discord.NotFound(mock.Mock(status=404, reason="x"), "없음")))
+        with self.assertNoLogs("discord.music_bot", "WARNING"):
+            await bot.discard(message)
 
     async def test_channel_without_panel_is_not_cleaned(self):
         channel = self.guild.text_channels[0]

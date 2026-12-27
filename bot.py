@@ -61,6 +61,7 @@ intents.message_content = True
 # 패널의 신청자 표시나 되돌려 주는 신청 글이 알림(@everyone 포함)을 울리지 않게 한다
 bot = commands.Bot(command_prefix="!", intents=intents, allowed_mentions=discord.AllowedMentions.none())
 music_channel = "음악채널"
+CHANNEL_LIMIT = 200  # 음악 채널에서 패널을 찾고 글을 정리할 때 보는 최근 글 수
 
 
 @bot.event
@@ -127,6 +128,7 @@ async def create_music_channel(ctx):
         await ctx.send(f"새로운 채팅 채널 '{music_channel}'이(가) 생성되었습니다!")
 
     players[guild.id].panel = await channel.send(view=MusicControlPanel(guild))
+    await clean_channel(guild)
 
 
 @bot.event
@@ -165,17 +167,19 @@ def is_in_music_channel():
 async def discard(message):
     try:
         await message.delete()
+    except discord.NotFound:
+        pass  # 이미 지워졌다
     except discord.HTTPException as e:
         log.warning("음악 채널의 글을 지우지 못했습니다: %s", e)
 
 
 async def clean_channel(guild):
-    """봇이 꺼져 있던 동안 음악 채널에 쌓인 글을 지운다"""
+    """음악 채널에서 지금 쓰는 패널만 남기고, 쌓인 글과 예전 패널을 지운다"""
     panel = players[guild.id].panel
     if not panel:  # 패널이 없으면 이름만 같은 다른 용도의 채널일 수 있다
         return
     try:
-        await panel.channel.purge(limit=100, check=lambda m: not (m.author == bot.user and m.components))
+        await panel.channel.purge(limit=CHANNEL_LIMIT, check=lambda m: m.id != panel.id)
     except discord.HTTPException as e:
         log.warning("음악 채널에 쌓인 글을 지우지 못했습니다(%s): %s", guild.name, e)
 
@@ -502,7 +506,7 @@ async def find_panel(guild):
     """음악 채널에서 가장 최근 패널을 찾는다. 없으면 None"""
     channel = discord.utils.get(guild.text_channels, name=music_channel)
     if channel:
-        async for message in channel.history(limit=50):
+        async for message in channel.history(limit=CHANNEL_LIMIT):
             if message.author == bot.user and message.components:
                 return message
     log.info("'%s' 채널이나 패널이 없어 갱신하지 않습니다", music_channel)
